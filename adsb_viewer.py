@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """ADS-B Viewer: shows aircraft near you using public ADS-B feeds."""
+import html
 import json
 import math
 import os
@@ -95,7 +96,6 @@ DEFAULTS = {
     "refresh_s": 5,
     "show_map": True,
     "show_radar": False,
-    "show_sources": True,
     "data_source": "internet",
     "receivers": "piaware.local, adsbexchange.local",
     "arrow_size": "Medium",
@@ -107,7 +107,7 @@ INK = QColor("#e8edf3")
 MUTED = QColor("#9aa7b5")
 GROUND = QColor("#a0a0a0")
 HOME = QColor("#d6003c")
-SOURCE_COLORS = {"ok": QColor("#3ddc84"), "standby": QColor("#9aa7b5"), "error": QColor("#ffa62b")}
+IN_USE = "#12a150"       # circle beside each server in use, in the status bar
 ALT_STOPS = [(0, "#ff5a36"), (5000, "#ffa62b"), (10000, "#f5e642"),
              (20000, "#4fd66b"), (30000, "#3fb8ff"), (40000, "#d77bff")]
 ALT_STOPS = [(ft, QColor(c)) for ft, c in ALT_STOPS]
@@ -297,7 +297,6 @@ class MapView(QWidget):
         self.aircraft = []
         self.selected = None          # hex code of the clicked aircraft
         self.message = ""
-        self.sources = []             # (state, server name, status text) for the Sources panel
         self.hidden_labels = 0
         self.manual = False           # True once the user pans or zooms
         self.center = (0.5, 0.5)
@@ -509,8 +508,6 @@ class MapView(QWidget):
         self.draw_legend(p)
         if self.s["show_radar"]:
             self.draw_radar_legend(p)
-        if self.s["show_sources"] and self.sources:
-            self.draw_sources(p)
         self.draw_details(p)
         if self.message:
             self.box(p, [self.message], QPointF(self.width() / 2, 12), center=True)
@@ -629,8 +626,6 @@ class MapView(QWidget):
         taken.append(self.legend_rect())
         if self.s["show_radar"]:
             taken.append(self.radar_legend_rect())
-        if self.s["show_sources"] and self.sources:
-            taken.append(self.sources_rect())
         home = self.to_screen(self.s["lat"], self.s["lon"])
         taken.append(QRectF(home.x() - 13, home.y() - 34, 26, 36))     # the location pin
         self.hidden_labels = 0
@@ -719,38 +714,6 @@ class MapView(QWidget):
             if label:
                 p.setPen(INK)
                 p.drawText(QPointF(band.right() + 8, band.center().y() + 4), label)
-
-    def sources_rect(self):
-        name, text = QFontMetrics(self.sized(9, True)), QFontMetrics(self.sized(8.5))
-        w = max([name.horizontalAdvance("Data sources")]
-                + [14 + name.horizontalAdvance(n) for _, n, _ in self.sources]
-                + [14 + text.horizontalAdvance(t) for _, _, t in self.sources]) + 20
-        row = name.height() + text.height() + 5
-        return QRectF(self.width() - w - 12, 12, w, name.height() + 14 + row * len(self.sources))
-
-    def draw_sources(self, p):
-        r = self.sources_rect()
-        bold, normal = self.sized(9, True), self.sized(8.5)
-        name, text = QFontMetrics(bold), QFontMetrics(normal)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(16, 21, 28, 225))
-        p.drawRoundedRect(r, 6, 6)
-        p.setFont(bold)
-        p.setPen(INK)
-        x, y = r.x() + 10, r.y() + 7
-        p.drawText(QPointF(x, y + name.ascent()), "Data sources")
-        y += name.height() + 4
-        for state, server, status in self.sources:
-            p.setPen(Qt.NoPen)
-            p.setBrush(SOURCE_COLORS[state])
-            p.drawEllipse(QPointF(x + 4, y + name.height() / 2), 4, 4)
-            p.setFont(bold)
-            p.setPen(INK)
-            p.drawText(QPointF(x + 14, y + name.ascent()), server)
-            p.setFont(normal)
-            p.setPen(MUTED)
-            p.drawText(QPointF(x + 14, y + name.height() + text.ascent()), status)
-            y += name.height() + text.height() + 5
 
     def draw_details(self, p):
         a = next((a for a in self.aircraft if a["hex"] == self.selected), None)
@@ -1110,7 +1073,6 @@ class Window(QMainWindow):
         self.online = None            # (time, name, aircraft) from the last good fetch
         self.rx = None
         self.last_ok = None
-        self.last_feed = ""
         self.errors = {}              # server name -> why its latest request failed
 
         self.map = MapView(self.s)
@@ -1136,12 +1098,6 @@ class Window(QMainWindow):
         box.toggled.connect(lambda on: self.toggle("show_radar", on))
         bar.addWidget(box)
         self.toggles["show_radar"] = box
-        box = QCheckBox("Sources")
-        box.setToolTip("Show which servers the aircraft data is coming from")
-        box.setChecked(self.s["show_sources"])
-        box.toggled.connect(lambda on: self.toggle("show_sources", on))
-        bar.addWidget(box)
-        self.toggles["show_sources"] = box
         bar.addSeparator()
         bar.addAction("Zoom in", lambda: self.map.zoom(1.4))
         bar.addAction("Zoom out", lambda: self.map.zoom(1 / 1.4))
@@ -1154,7 +1110,12 @@ class Window(QMainWindow):
         self.leave_full.setEnabled(False)
 
         self.status = QLabel()
+        # Clip this text in a narrow window, rather than let it set the window's minimum width.
+        self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.statusBar().addWidget(self.status, 1)
+        self.servers = QLabel()       # every server, with a green circle beside those in use
+        self.servers.setTextFormat(Qt.RichText)
+        self.statusBar().addPermanentWidget(self.servers)
         self.poll = QTimer(self)
         self.poll.timeout.connect(self.fetch)
         self.clock = QTimer(self)
@@ -1327,16 +1288,11 @@ class Window(QMainWindow):
                 merged[a["hex"]] = new
         self.map.aircraft = sorted(merged.values(), key=lambda a: a["dist"])
         self.last_ok = max(p[0] for p in parts) if parts else self.last_ok
-        names = [p[1] for p in parts]
-        if self.rx in parts:
-            n_rx = len(self.rx[2])
-            names[-1] = f"receiver {self.rx[1]} ({n_rx} in range)"
-        self.last_feed = " + ".join(names)
         self.map.update()
         self.tick()
 
     def source_rows(self):
-        """(state, server, status) for every server the app uses or could use."""
+        """(in use, server, status) for every server the app uses or could use."""
         if not self.map.located:
             return []
         now = time.monotonic()
@@ -1346,17 +1302,17 @@ class Window(QMainWindow):
             age = int(now - latest[0]) if fresh else 0
             if key in self.errors:
                 text = "Failed: " + self.errors[key]
-                return "error", server, text + (f", last data {age} s ago" if fresh else "")
+                return False, server, text + (f", last data {age} s ago" if fresh else "")
             if fresh:
-                return "ok", server, f"In use, {len(latest[2])} aircraft, {age} s ago"
-            return "standby", server, standby
+                return True, server, f"In use, {len(latest[2])} aircraft, {age} s ago"
+            return False, server, standby
 
         online_up = self.online and now - self.online[0] <= STALE_SECONDS
         rows = [row(name, name, self.online,
                     "Standby, not being queried" if online_up or i != self.feed else "Connecting…")
                 for i, (name, _) in enumerate(FEEDS)]
         if self.s["data_source"] != "receiver":
-            return rows + [("standby", "My receivers", "Off, turn on in Settings")]
+            return rows + [(False, "My receivers", "Off, turn on in Settings")]
         rx_up = self.rx and now - self.rx[0] <= STALE_SECONDS
         for name in dict.fromkeys(n for n, _ in receiver_sources(self.s["receivers"])):
             rows.append(row(name[len("Receiver "):], name, self.rx,
@@ -1365,10 +1321,10 @@ class Window(QMainWindow):
 
     def tick(self):
         rows = self.source_rows()
-        if rows != self.map.sources:
-            self.map.sources = rows
-            if self.s["show_sources"]:
-                self.map.update()
+        self.servers.setText("&nbsp;&nbsp; ".join(
+            (f'<span style="color:{IN_USE}">●</span>' if used else "○") + "&nbsp;" + html.escape(name)
+            for used, name, _ in rows))
+        self.servers.setToolTip("\n".join(f"{name}: {status}" for _, name, status in rows))
         failing = (self.failures >= len(FEEDS)
                    and not (self.rx and time.monotonic() - self.rx[0] <= STALE_SECONDS))
         if self.last_ok is None:
@@ -1385,9 +1341,9 @@ class Window(QMainWindow):
             self.map.message = message
             self.map.update()
         n = len(self.map.aircraft)
-        text = f"{n} aircraft in range  ·  {self.last_feed}, updated {age} s ago"
+        text = f"{n} aircraft in range  ·  updated {age} s ago"
         if self.map.hidden_labels:
-            text += f"  ·  {self.map.hidden_labels} labels hidden to avoid overlap, zoom in to see them"
+            text += f"  ·  {self.map.hidden_labels} labels hidden, zoom in"
         self.status.setText(text)
 
 

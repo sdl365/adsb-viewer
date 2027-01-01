@@ -5,10 +5,9 @@ the window's title bar. For each new release: raise `VERSION`, then add an entry
 top of this file describing what changed.
 
 ## v1.5 – 2027-01-01
-- New "Data sources" panel on the map, switched on or off with the "Sources" toolbar box.
-  It lists every online service and receiver, and shows which are in use, how many
-  aircraft each reports in range, how old the data is, which are on standby, and why
-  any have failed.
+- The status bar lists every online service and receiver, with a green circle beside
+  each one in use and an empty circle beside the others. Point at the list to see
+  aircraft counts, how old the data is, and why any server failed.
 
 ## v1.4 – 2026-12-30
 - Optional: add aircraft from your own receivers (PiAware, ADS-B Exchange image,
