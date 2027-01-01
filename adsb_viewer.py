@@ -23,7 +23,7 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                              QWidget)
 
 APP = "adsb-viewer"
-VERSION = "1.4"          # bump on every release and add an entry to CHANGELOG.md
+VERSION = "1.5"          # bump on every release and add an entry to CHANGELOG.md
 USER_AGENT = b"adsb-viewer/1.0 (personal desktop app)"
 if sys.platform == "win32":
     CONFIG = Path(os.environ.get("APPDATA") or Path.home()) / APP / "settings.json"
@@ -95,6 +95,7 @@ DEFAULTS = {
     "refresh_s": 5,
     "show_map": True,
     "show_radar": False,
+    "show_sources": True,
     "data_source": "internet",
     "receivers": "piaware.local, adsbexchange.local",
     "arrow_size": "Medium",
@@ -106,6 +107,7 @@ INK = QColor("#e8edf3")
 MUTED = QColor("#9aa7b5")
 GROUND = QColor("#a0a0a0")
 HOME = QColor("#d6003c")
+SOURCE_COLORS = {"ok": QColor("#3ddc84"), "standby": QColor("#9aa7b5"), "error": QColor("#ffa62b")}
 ALT_STOPS = [(0, "#ff5a36"), (5000, "#ffa62b"), (10000, "#f5e642"),
              (20000, "#4fd66b"), (30000, "#3fb8ff"), (40000, "#d77bff")]
 ALT_STOPS = [(ft, QColor(c)) for ft, c in ALT_STOPS]
@@ -250,6 +252,19 @@ UNREACHABLE = (QNetworkReply.HostNotFoundError, QNetworkReply.TimeoutError,
                QNetworkReply.OperationCanceledError, QNetworkReply.ConnectionRefusedError)
 
 
+def failure_reason(reply):
+    """A few plain words for why a server could not be used."""
+    code = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+    if code and int(code) >= 400:
+        return "too many requests" if int(code) == 429 else f"server error {code}"
+    return {QNetworkReply.NoError: "unreadable data",
+            QNetworkReply.HostNotFoundError: "not found",
+            QNetworkReply.ConnectionRefusedError: "connection refused",
+            QNetworkReply.TimeoutError: "no answer",
+            QNetworkReply.OperationCanceledError: "no answer",
+            }.get(reply.error(), "connection failed")
+
+
 def split_receivers(text):
     return [t for t in re.split(r"[\s,;]+", text.strip()) if t]
 
@@ -282,6 +297,7 @@ class MapView(QWidget):
         self.aircraft = []
         self.selected = None          # hex code of the clicked aircraft
         self.message = ""
+        self.sources = []             # (state, server name, status text) for the Sources panel
         self.hidden_labels = 0
         self.manual = False           # True once the user pans or zooms
         self.center = (0.5, 0.5)
@@ -493,6 +509,8 @@ class MapView(QWidget):
         self.draw_legend(p)
         if self.s["show_radar"]:
             self.draw_radar_legend(p)
+        if self.s["show_sources"] and self.sources:
+            self.draw_sources(p)
         self.draw_details(p)
         if self.message:
             self.box(p, [self.message], QPointF(self.width() / 2, 12), center=True)
@@ -611,6 +629,8 @@ class MapView(QWidget):
         taken.append(self.legend_rect())
         if self.s["show_radar"]:
             taken.append(self.radar_legend_rect())
+        if self.s["show_sources"] and self.sources:
+            taken.append(self.sources_rect())
         home = self.to_screen(self.s["lat"], self.s["lon"])
         taken.append(QRectF(home.x() - 13, home.y() - 34, 26, 36))     # the location pin
         self.hidden_labels = 0
@@ -699,6 +719,38 @@ class MapView(QWidget):
             if label:
                 p.setPen(INK)
                 p.drawText(QPointF(band.right() + 8, band.center().y() + 4), label)
+
+    def sources_rect(self):
+        name, text = QFontMetrics(self.sized(9, True)), QFontMetrics(self.sized(8.5))
+        w = max([name.horizontalAdvance("Data sources")]
+                + [14 + name.horizontalAdvance(n) for _, n, _ in self.sources]
+                + [14 + text.horizontalAdvance(t) for _, _, t in self.sources]) + 20
+        row = name.height() + text.height() + 5
+        return QRectF(self.width() - w - 12, 12, w, name.height() + 14 + row * len(self.sources))
+
+    def draw_sources(self, p):
+        r = self.sources_rect()
+        bold, normal = self.sized(9, True), self.sized(8.5)
+        name, text = QFontMetrics(bold), QFontMetrics(normal)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(16, 21, 28, 225))
+        p.drawRoundedRect(r, 6, 6)
+        p.setFont(bold)
+        p.setPen(INK)
+        x, y = r.x() + 10, r.y() + 7
+        p.drawText(QPointF(x, y + name.ascent()), "Data sources")
+        y += name.height() + 4
+        for state, server, status in self.sources:
+            p.setPen(Qt.NoPen)
+            p.setBrush(SOURCE_COLORS[state])
+            p.drawEllipse(QPointF(x + 4, y + name.height() / 2), 4, 4)
+            p.setFont(bold)
+            p.setPen(INK)
+            p.drawText(QPointF(x + 14, y + name.ascent()), server)
+            p.setFont(normal)
+            p.setPen(MUTED)
+            p.drawText(QPointF(x + 14, y + name.height() + text.ascent()), status)
+            y += name.height() + text.height() + 5
 
     def draw_details(self, p):
         a = next((a for a in self.aircraft if a["hex"] == self.selected), None)
@@ -1059,6 +1111,7 @@ class Window(QMainWindow):
         self.rx = None
         self.last_ok = None
         self.last_feed = ""
+        self.errors = {}              # server name -> why its latest request failed
 
         self.map = MapView(self.s)
         self.setCentralWidget(self.map)
@@ -1083,6 +1136,12 @@ class Window(QMainWindow):
         box.toggled.connect(lambda on: self.toggle("show_radar", on))
         bar.addWidget(box)
         self.toggles["show_radar"] = box
+        box = QCheckBox("Sources")
+        box.setToolTip("Show which servers the aircraft data is coming from")
+        box.setChecked(self.s["show_sources"])
+        box.toggled.connect(lambda on: self.toggle("show_sources", on))
+        bar.addWidget(box)
+        self.toggles["show_sources"] = box
         bar.addSeparator()
         bar.addAction("Zoom in", lambda: self.map.zoom(1.4))
         bar.addAction("Zoom out", lambda: self.map.zoom(1 / 1.4))
@@ -1156,6 +1215,7 @@ class Window(QMainWindow):
                 old.abort()
         self.failures = 0
         self.feed = 0
+        self.errors = {}
         self.rx_index = 0
         self.rx_retry = 0.0
         if self.s["data_source"] != "receiver":
@@ -1211,6 +1271,7 @@ class Window(QMainWindow):
             planes = self.read(reply)
         except (ValueError, TypeError, AttributeError) as e:
             print(f"{name}: {e}", file=sys.stderr)
+            self.errors[name] = failure_reason(reply)
             self.feed = (self.feed + 1) % len(FEEDS)
             self.failures += 1
             if self.failures < len(FEEDS):
@@ -1218,6 +1279,7 @@ class Window(QMainWindow):
             self.tick()
             return
         self.failures = 0
+        self.errors.pop(name, None)
         self.online = (time.monotonic(), name, planes)
         self.combine()
 
@@ -1230,6 +1292,7 @@ class Window(QMainWindow):
             planes = self.read(reply)
         except (ValueError, TypeError, AttributeError) as e:
             print(f"{name}: {e}", file=sys.stderr)
+            self.errors[name] = failure_reason(reply)
             if reply.error() in UNREACHABLE:
                 # Not on this network: skip that receiver's other paths.
                 while self.rx_index + 1 < len(sources) and sources[self.rx_index + 1][0] == name:
@@ -1242,6 +1305,7 @@ class Window(QMainWindow):
                 self.rx_retry = time.monotonic() + RECEIVER_RETRY_SECONDS
             self.tick()
             return
+        self.errors.pop(name, None)
         self.rx = (time.monotonic(), name[len("Receiver "):], planes)
         self.combine()
 
@@ -1271,7 +1335,40 @@ class Window(QMainWindow):
         self.map.update()
         self.tick()
 
+    def source_rows(self):
+        """(state, server, status) for every server the app uses or could use."""
+        if not self.map.located:
+            return []
+        now = time.monotonic()
+
+        def row(server, key, latest, standby):
+            fresh = latest and latest[1] == server and now - latest[0] <= STALE_SECONDS
+            age = int(now - latest[0]) if fresh else 0
+            if key in self.errors:
+                text = "Failed: " + self.errors[key]
+                return "error", server, text + (f", last data {age} s ago" if fresh else "")
+            if fresh:
+                return "ok", server, f"In use, {len(latest[2])} aircraft, {age} s ago"
+            return "standby", server, standby
+
+        online_up = self.online and now - self.online[0] <= STALE_SECONDS
+        rows = [row(name, name, self.online,
+                    "Standby, not being queried" if online_up or i != self.feed else "Connecting…")
+                for i, (name, _) in enumerate(FEEDS)]
+        if self.s["data_source"] != "receiver":
+            return rows + [("standby", "My receivers", "Off, turn on in Settings")]
+        rx_up = self.rx and now - self.rx[0] <= STALE_SECONDS
+        for name in dict.fromkeys(n for n, _ in receiver_sources(self.s["receivers"])):
+            rows.append(row(name[len("Receiver "):], name, self.rx,
+                            "Standby, not being queried" if rx_up else "Connecting…"))
+        return rows
+
     def tick(self):
+        rows = self.source_rows()
+        if rows != self.map.sources:
+            self.map.sources = rows
+            if self.s["show_sources"]:
+                self.map.update()
         failing = (self.failures >= len(FEEDS)
                    and not (self.rx and time.monotonic() - self.rx[0] <= STALE_SECONDS))
         if self.last_ok is None:

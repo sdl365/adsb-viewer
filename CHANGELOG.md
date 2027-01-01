@@ -4,6 +4,12 @@ The version number lives in `VERSION` near the top of `adsb_viewer.py` and is sh
 the window's title bar. For each new release: raise `VERSION`, then add an entry at the
 top of this file describing what changed.
 
+## v1.5 – 2027-01-01
+- New "Data sources" panel on the map, switched on or off with the "Sources" toolbar box.
+  It lists every online service and receiver, and shows which are in use, how many
+  aircraft each reports in range, how old the data is, which are on standby, and why
+  any have failed.
+
 ## v1.4 – 2026-12-30
 - Optional: add aircraft from your own receivers (PiAware, ADS-B Exchange image,
   dump1090 / readsb / tar1090) on the local network. Settings → Aircraft data →
