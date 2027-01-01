@@ -9,7 +9,7 @@ adsb.fi and adsb.lol feeds. No API key is needed.
 
 ## Download
 
-Get `ADS-B-Viewer-v1.4.zip` from the Releases page. It holds everything in one folder,
+Get `ADS-B-Viewer-v1.5.zip` from the Releases page. It holds everything in one folder,
 for both Windows and Linux. Extract the whole zip before running anything.
 
 **Windows 10 or 11, 64-bit:** double-click `ADS-B Viewer.exe`. Nothing else to install.
